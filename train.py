@@ -31,7 +31,7 @@ from sklearn.model_selection import TimeSeriesSplit
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
-from common import FITUR_SET, KANAL_ONLINE, buat_fitur
+from common import FITUR_SET, KANAL_ONLINE, buat_fitur, tandai_libur
 
 LAT, LON = -6.27036, 106.88926  # titik cuaca (sama seperti notebook awal)
 N_SPLITS = 5
@@ -75,7 +75,15 @@ def bangun_harian(df):
 
     share = d.groupby("product_name")["quantity"].sum()
     share = (share / share.sum()).sort_values(ascending=False)
-    return harian, share
+
+    # Parameter ekonomi untuk simulasi promo (rata-rata historis, bisa diubah pemilik di aplikasi)
+    gross = pd.to_numeric(d["gross_sales"], errors="coerce").fillna(0)
+    m = d["discount_amount"] > 0
+    ekonomi = dict(
+        harga_rata2=float(gross.sum() / d["quantity"].sum()),
+        diskon_promo=float(d.loc[m, "discount_amount"].sum() / gross[m].sum()) if m.any() else 0.0,
+    )
+    return harian, share, ekonomi
 
 
 def muat_cuaca(path, awal, akhir):
@@ -136,7 +144,7 @@ def main():
     a = ap.parse_args()
 
     # 1-3. Data
-    harian, share = bangun_harian(muat_transaksi(a.csv))
+    harian, share, ekonomi = bangun_harian(muat_transaksi(a.csv))
     cuaca = muat_cuaca(a.cuaca, harian.index.min(), harian.index.max())
     harian = harian.join(cuaca)
     n_kosong = int(harian[["suhu", "hujan"]].isna().sum().sum())
@@ -145,17 +153,22 @@ def main():
         harian[["suhu", "hujan"]] = harian[["suhu", "hujan"]].interpolate(limit_direction="both")
     harian["weekend"] = (harian.index.day_of_week >= 5).astype(int)
     harian["gajian"] = ((harian.index.day >= 25) | (harian.index.day <= 2)).astype(int)
+    harian["libur"] = tandai_libur(harian.index)
     print(f"\nData harian: {len(harian)} hari, rata-rata {harian['total'].mean():.1f} porsi/hari")
 
     # 4. Uji hipotesis
     baris = []
-    for kol, label in [("hujan", "Curah hujan"), ("suhu", "Suhu rata-rata"), ("weekend", "Weekend"),
-                       ("promo", "Rasio promo"), ("gajian", "Tanggal gajian")]:
+    faktor = [("hujan", "Curah hujan"), ("suhu", "Suhu rata-rata"), ("weekend", "Weekend"),
+              ("promo", "Rasio promo"), ("gajian", "Tanggal gajian"),
+              ("libur", "Hari libur / cuti bersama")]
+    alpha = 0.05 / len(faktor)  # koreksi Bonferroni untuk beberapa hipotesis sekaligus
+    print(f"Ambang signifikan setelah koreksi Bonferroni: p < {alpha:.4f}")
+    for kol, label in faktor:
         r1, p1 = spearmanr(harian[kol], harian["total"])
         r2, p2 = spearmanr(harian[kol], harian["online"])
         baris.append({"Faktor": label, "r (total)": r1, "p (total)": p1,
                       "r (online)": r2, "p (online)": p2,
-                      "Signifikan (p<0,05)": "Ya" if p1 < 0.05 else "Tidak"})
+                      "Signifikan (Bonferroni)": "Ya" if p1 < alpha else "Tidak"})
     korelasi = pd.DataFrame(baris)
     print("\nKorelasi Spearman:\n", korelasi.round(3).to_string(index=False))
 
@@ -204,11 +217,43 @@ def main():
         ablasi.append({"Model": fam, "MAE tanpa cuaca": a0, "MAE dengan cuaca": a1,
                        "Perubahan (%)": 100 * (a1 - a0) / a0})
     ablasi = pd.DataFrame(ablasi)
+    abl_libur = []
+    for fam in ["Poisson", "RandomForest"]:
+        a0 = tabel.loc[tabel["Model"] == f"{fam} | Hari+Promo+Gajian", "MAE CV"].iloc[0]
+        a1 = tabel.loc[tabel["Model"] == f"{fam} | Hari+Promo+Gajian+Libur", "MAE CV"].iloc[0]
+        abl_libur.append({"Model": fam, "MAE tanpa libur": a0, "MAE dengan libur": a1,
+                          "Perubahan (%)": 100 * (a1 - a0) / a0})
+    ablasi_libur = pd.DataFrame(abl_libur)
+    print("\nEfek menambah hari libur:\n", ablasi_libur.round(3).to_string(index=False))
+
+    hk = harian[harian["weekend"] == 0]
+    ringkas_libur = dict(
+        n_libur=int(harian["libur"].sum()), n_libur_hk=int(hk["libur"].sum()),
+        rata_libur_hk=float(hk.loc[hk["libur"] == 1, "total"].mean()) if hk["libur"].sum() else float("nan"),
+        rata_biasa_hk=float(hk.loc[hk["libur"] == 0, "total"].mean()),
+    )
+    print("Ringkasan libur:", {k: round(v, 2) for k, v in ringkas_libur.items()})
     print("\nEfek menambah cuaca:\n", ablasi.round(3).to_string(index=False))
 
     # 7. Latih ulang di semua data, rentang prediksi dari residual CV
     model = pabrik_pilih().fit(X_all[cols], y)
     res = residu_cv[nama_pilih]
+
+    # Model respons promo (Poisson): efek promo yang mulus dan bisa dibaca, untuk simulasi strategi
+    cols_p = FITUR_SET["Hari+Promo+Gajian"]
+    buat_p = lambda: PoissonRegressor(alpha=1e-3, max_iter=5000)
+    model_promo = buat_p().fit(X_all[cols_p], y)
+    j = cols_p.index("promo")
+    rng = np.random.default_rng(42)
+    koef = []
+    for _ in range(300):  # bootstrap hari untuk rentang ketidakpastian (indikatif)
+        ix = rng.integers(0, len(y), len(y))
+        koef.append(buat_p().fit(X_all[cols_p].iloc[ix], y.iloc[ix]).coef_[j])
+    per10 = lambda k: 100 * (np.exp(np.asarray(k) * 0.10) - 1)
+    efek_promo = dict(per10=float(per10(model_promo.coef_[j])),
+                      lo=float(np.percentile(per10(koef), 5)), hi=float(np.percentile(per10(koef), 95)))
+    print(f"\nEfek promo (+10 poin): {efek_promo['per10']:+.1f}% "
+          f"(rentang 90%: {efek_promo['lo']:+.1f}% s/d {efek_promo['hi']:+.1f}%)")
     holdout = pd.DataFrame({
         "Aktual": y.iloc[n_dev:].values,
         "Model terpilih": pred_hold[nama_pilih],
@@ -218,8 +263,9 @@ def main():
     bundle = dict(
         model=model, nama_model=nama_pilih, cara_pilih=cara_pilih, fitur=cols, set_fitur=fs_pilih,
         pakai_cuaca="hujan" in cols,
-        tabel_model=tabel, korelasi=korelasi, ablasi_cuaca=ablasi, holdout=holdout,
-        harian=harian, share=share,
+        tabel_model=tabel, korelasi=korelasi, ablasi_cuaca=ablasi, ablasi_libur=ablasi_libur,
+        ringkas_libur=ringkas_libur, holdout=holdout,
+        harian=harian, share=share, ekonomi=ekonomi, model_promo=model_promo, cols_promo=cols_p, efek_promo=efek_promo,
         q_lo=float(np.quantile(res, 0.10)), q_hi=float(np.quantile(res, 0.90)),
         rata_promo=float(harian["promo"].mean()),
         lat=LAT, lon=LON, tanggal_terakhir=harian.index.max(),
